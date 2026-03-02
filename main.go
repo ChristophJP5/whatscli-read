@@ -490,12 +490,8 @@ func EnterCommand(key tcell.Key) {
 		textInput.SetText("")
 		return
 	}
-	// no command, send as message
-	msg := messages.Command{
-		Name:   "send",
-		Params: []string{currentReceiver.Id, sndTxt},
-	}
-	sessionManager.CommandChannel <- msg
+	// no command, send as message - but we're removing this functionality
+	PrintText("Message sending is disabled. This version of whatscli only allows reading messages.")
 	textInput.SetText("")
 }
 

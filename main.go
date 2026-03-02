@@ -22,6 +22,7 @@ var VERSION string = "v1.0.11"
 var sndTxt string = ""
 var currentReceiver messages.Chat = messages.Chat{}
 var curRegions []messages.Message
+var rebuildingTree bool
 
 var textView *tview.TextView
 var treeView *tview.TreeView
@@ -141,6 +142,9 @@ func MakeTree() *tview.TreeView {
 
 	// If a chat was selected, open it.
 	treeView.SetChangedFunc(func(node *tview.TreeNode) {
+		if rebuildingTree {
+			return
+		}
 		reference := node.GetReference()
 		if reference == nil {
 			SetDisplayedChat(messages.Chat{"", false, "", 0, 0})
@@ -632,7 +636,15 @@ func getTextMessageString(msg *messages.Message) string {
 	if msg.FromMe { //msg from me
 		out += "[-::d](" + time + ") [" + colorMe + "::b]Me: [-::-]" + text
 	} else { // message from others
-		out += "[-::d](" + time + ") [" + colorContact + "::b]" + msg.ContactShort + ": [-::-]" + text
+		contactShort := msg.ContactShort
+		if contactShort == "" {
+			contactShort = msg.ContactName
+		}
+		if contactShort == "" && msg.ContactId != "" {
+			// fall back to the number part of the JID
+			contactShort = strings.SplitN(msg.ContactId, "@", 2)[0]
+		}
+		out += "[-::d](" + time + ") [" + colorContact + "::b]" + contactShort + ": [-::-]" + text
 	}
 	out += "[\"\"]"
 	return out
@@ -668,6 +680,7 @@ func (u UiHandler) NewScreen(msgs []messages.Message) {
 // loads the chat data from storage to the TreeView
 func (u UiHandler) SetChats(ids []messages.Chat) {
 	go app.QueueUpdateDraw(func() {
+		rebuildingTree = true
 		chatRoot.ClearChildren()
 		oldId := currentReceiver.Id
 		for _, element := range ids {
@@ -700,6 +713,7 @@ func (u UiHandler) SetChats(ids []messages.Chat) {
 				treeView.SetCurrentNode(node)
 			}
 		}
+		rebuildingTree = false
 	})
 }
 

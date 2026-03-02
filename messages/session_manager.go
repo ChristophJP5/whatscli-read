@@ -331,16 +331,13 @@ func (sm *SessionManager) loadRecentChats() {
 				Id:          jidStr,
 				IsGroup:     isGroup,
 				Name:        name,
-				Unread:      0, // We don't have unread info here
-				LastMessage: time.Now().Unix(),
+				Unread:      0,
+				LastMessage: 0, // no messages yet; history sync will provide real timestamps
 			}
 			
 			// Add to database
 			sm.db.AddChat(chatObj)
 			chatCount++
-			
-			// Load recent messages for this chat in the background
-			go sm.loadRecentMessages(jidStr)
 		}
 		
 		// Update UI with the new chat list
@@ -394,23 +391,6 @@ func (sm *SessionManager) loadContacts() {
 	
 	if contactCount > 0 {
 		sm.uiHandler.PrintText(fmt.Sprintf("Loaded %d contacts", contactCount))
-	}
-}
-
-// loadRecentMessages loads the most recent messages for a chat
-func (sm *SessionManager) loadRecentMessages(chatJID string) {
-	if sm.client == nil || !sm.client.IsConnected() {
-		return
-	}
-	
-	// For now, message history retrieval is limited in whatsmeow
-	// Messages will be populated as they're sent and received
-	sm.uiHandler.PrintText(fmt.Sprintf("Message history for %s will be populated as you communicate", chatJID))
-	
-	// If this is the currently selected chat, update the UI
-	if chatJID == sm.currentReceiver {
-		screen := sm.getMessages(chatJID)
-		sm.uiHandler.NewScreen(screen)
 	}
 }
 
@@ -510,110 +490,13 @@ func (sm *SessionManager) execCommand(command Command) {
 		sm.uiHandler.PrintText("[" + config.Config.Colors.Negative + "]Unknown command: [-]" + cmd)
 	case "backlog":
 		if sm.currentReceiver != "" {
-			// First approach: Try to use the direct conversation query method
-			jid, err := types.ParseJID(sm.currentReceiver)
-			if err != nil {
-				sm.uiHandler.PrintError(fmt.Errorf("invalid JID: %v", err))
-				return
-			}
-			
-			sm.uiHandler.PrintText("Retrieving message history...")
-			
-			// Get existing messages to compare later
 			existingMessages := sm.db.GetMessages(sm.currentReceiver)
-			
-			// Find the ID of the oldest message we have - not used currently but could be in future
-			var oldestTimestamp uint64 = ^uint64(0) // Maximum uint64 value
-			for _, msg := range existingMessages {
-				if msg.Timestamp < oldestTimestamp {
-					oldestTimestamp = msg.Timestamp
-				}
+			if len(existingMessages) > 0 {
+				sm.uiHandler.PrintText(fmt.Sprintf("This chat has %d messages in the current session.", len(existingMessages)))
+			} else {
+				sm.uiHandler.PrintText("No messages in this session. WhatsApp only sends message history when a new device is paired.")
+				sm.uiHandler.PrintText("Use [::b]/reset[::-] to remove the session and rescan the QR code to reload history.")
 			}
-			
-			// Try multiple approaches:
-			var messagesFetched bool
-			
-			// 1. First try direct message fetch
-			if sm.client.IsConnected() {
-				sm.uiHandler.PrintText("Attempting to fetch older messages...")
-				
-				// Try to send a simpler read receipt which sometimes triggers history sync
-				receiptType := types.ReceiptTypeRead
-				err := sm.client.MarkRead(context.Background(), []types.MessageID{}, time.Now(), jid, jid, receiptType)
-				if err != nil {
-					sm.uiHandler.PrintText(fmt.Sprintf("Note: Could not send read receipt: %v", err))
-				}
-				
-				// Wait a bit
-				time.Sleep(2 * time.Second)
-				
-				// Check if we got any new messages
-				updatedMessages := sm.db.GetMessages(sm.currentReceiver)
-				if len(updatedMessages) > len(existingMessages) {
-					messagesFetched = true
-					sm.uiHandler.PrintText(fmt.Sprintf("Loaded %d additional messages", len(updatedMessages)-len(existingMessages)))
-				}
-			}
-			
-			// 2. If that didn't work, try a presence update which can trigger history sync
-			if !messagesFetched && sm.client.IsConnected() {
-				sm.uiHandler.PrintText("Trying alternative method...")
-				
-				// Send chat presence - using ChatPresence constants from the types package
-				err = sm.client.SendChatPresence(context.Background(), jid, types.ChatPresenceComposing, types.ChatPresenceMediaText)
-				if err != nil {
-					sm.uiHandler.PrintText(fmt.Sprintf("Note: Could not send chat presence: %v", err))
-				}
-				
-				// Wait a bit longer for any messages to arrive
-				time.Sleep(3 * time.Second)
-				
-				// Check if we got any new messages
-				updatedMessages := sm.db.GetMessages(sm.currentReceiver)
-				if len(updatedMessages) > len(existingMessages) {
-					messagesFetched = true
-					sm.uiHandler.PrintText(fmt.Sprintf("Loaded %d additional messages", len(updatedMessages)-len(existingMessages)))
-				}
-			}
-			
-			// 3. Last resort: try history sync notification
-			if !messagesFetched && sm.client.IsConnected() {
-				sm.uiHandler.PrintText("Trying final method...")
-				
-				// Create context with timeout
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				
-				// Create a basic history sync notification
-				historyMsg := &waProto.Message{
-					ProtocolMessage: &waProto.ProtocolMessage{
-						HistorySyncNotification: &waProto.HistorySyncNotification{
-							ChunkOrder:    proto.Uint32(0),
-							FileLength:    proto.Uint64(0),
-							FileEncSHA256: []byte{},
-						},
-						Type: waProto.ProtocolMessage_HISTORY_SYNC_NOTIFICATION.Enum(),
-					},
-				}
-				
-				// Send it and ignore errors (it may not work)
-				sm.client.SendMessage(ctx, jid, historyMsg)
-				
-				// Wait a bit longer for any messages to arrive
-				time.Sleep(3 * time.Second)
-				
-				// Final check if we got any new messages
-				finalMessages := sm.db.GetMessages(sm.currentReceiver)
-				if len(finalMessages) > len(existingMessages) {
-					sm.uiHandler.PrintText(fmt.Sprintf("Loaded %d additional messages", len(finalMessages)-len(existingMessages)))
-				} else {
-					sm.uiHandler.PrintText("No additional messages found. WhatsApp may limit history access.")
-				}
-			}
-			
-			// Show the updated message list
-			screen := sm.getMessages(sm.currentReceiver)
-			sm.uiHandler.NewScreen(screen)
 		} else {
 			sm.printCommandUsage("backlog", "-> only works in a chat")
 		}
@@ -785,6 +668,8 @@ func (eh *eventHandler) Handle(evt interface{}) {
 	switch v := evt.(type) {
 	case *events.Message:
 		eh.handleMessage(v)
+	case *events.HistorySync:
+		eh.handleHistorySync(v)
 	case *events.Connected:
 		eh.sm.StatusChannel <- StatusMsg{true, nil}
 	case *events.Disconnected:
@@ -796,75 +681,252 @@ func (eh *eventHandler) Handle(evt interface{}) {
 	}
 }
 
+// handleHistorySync processes history sync events that WhatsApp sends after a new device is paired
+func (eh *eventHandler) handleHistorySync(evt *events.HistorySync) {
+	conversations := evt.Data.GetConversations()
+	if len(conversations) == 0 {
+		return
+	}
+
+	chatCount := 0
+	msgCount := 0
+	for _, conv := range conversations {
+		chatID := conv.GetID()
+		if chatID == "" {
+			continue
+		}
+
+		jid, err := types.ParseJID(chatID)
+		if err != nil {
+			continue
+		}
+
+		name := conv.GetName()
+		if name == "" {
+			name = conv.GetDisplayName()
+		}
+		if name == "" {
+			name = jid.User
+		}
+
+		isGroup := jid.Server == "g.us"
+		lastMsgTS := int64(conv.GetConversationTimestamp())
+		if lastMsgTS == 0 {
+			lastMsgTS = time.Now().Unix()
+		}
+
+		chatObj := Chat{
+			Id:          jid.String(),
+			IsGroup:     isGroup,
+			Name:        name,
+			Unread:      int(conv.GetUnreadCount()),
+			LastMessage: lastMsgTS,
+		}
+		eh.sm.db.AddChat(chatObj)
+		chatCount++
+
+		// Process messages in this conversation
+		for _, histMsg := range conv.GetMessages() {
+			webMsg := histMsg.GetMessage()
+			if webMsg == nil {
+				continue
+			}
+
+			msgID := webMsg.GetKey().GetID()
+			if msgID == "" {
+				continue
+			}
+
+			// Skip pure stub/system messages (no message body at all)
+			if webMsg.GetMessage() == nil && webMsg.GetMessageStubType() != 0 {
+				continue
+			}
+
+			text := extractTextFromWebMsg(webMsg)
+
+			fromMe := webMsg.GetKey().GetFromMe()
+			timestamp := webMsg.GetMessageTimestamp()
+			pushName := webMsg.GetPushName()
+
+			senderJID := chatID
+			if fromMe && eh.sm.client != nil && eh.sm.client.Store.ID != nil {
+				senderJID = eh.sm.client.Store.ID.String()
+			} else if participant := webMsg.GetKey().GetParticipant(); participant != "" {
+				senderJID = participant
+			}
+
+			// Resolve the best display name for this sender
+			contactName := pushName
+			contactShort := pushName
+			if !fromMe {
+				if contactName == "" {
+					// For 1-on-1 chats, the conversation name IS the person's name
+					if !isGroup {
+						contactName = name
+						contactShort = name
+					} else {
+						// For groups, fall back to the sender JID user part
+						if p, err2 := types.ParseJID(senderJID); err2 == nil {
+							contactShort = p.User
+							contactName = p.User
+						}
+					}
+				}
+			}
+
+			msg := Message{
+				Id:           msgID,
+				ChatId:       jid.String(),
+				FromMe:       fromMe,
+				Timestamp:    timestamp,
+				Text:         text,
+				ContactId:    senderJID,
+				ContactName:  contactName,
+				ContactShort: contactShort,
+			}
+			eh.sm.db.AddMessage(msg)
+			msgCount++
+		}
+	}
+
+	if chatCount > 0 || msgCount > 0 {
+		eh.sm.uiHandler.PrintText(fmt.Sprintf("History sync (%s): %d chats, %d messages", evt.Data.GetSyncType(), chatCount, msgCount))
+		eh.sm.uiHandler.SetChats(eh.sm.db.GetChatIds())
+		if eh.sm.currentReceiver != "" {
+			eh.sm.uiHandler.NewScreen(eh.sm.getMessages(eh.sm.currentReceiver))
+		}
+	}
+}
+
+// extractTextFromWebMsg extracts displayable text from a WebMessageInfo
+func extractTextFromWebMsg(webMsg *waProto.WebMessageInfo) string {
+	m := webMsg.GetMessage()
+	if m == nil {
+		return "[Message]"
+	}
+	if text := m.GetConversation(); text != "" {
+		return text
+	}
+	if ext := m.GetExtendedTextMessage(); ext != nil {
+		if text := ext.GetText(); text != "" {
+			return text
+		}
+	}
+	if img := m.GetImageMessage(); img != nil {
+		if caption := img.GetCaption(); caption != "" {
+			return "[IMAGE] " + caption
+		}
+		return "[IMAGE]"
+	}
+	if m.GetVideoMessage() != nil {
+		if caption := m.GetVideoMessage().GetCaption(); caption != "" {
+			return "[VIDEO] " + caption
+		}
+		return "[VIDEO]"
+	}
+	if m.GetAudioMessage() != nil {
+		return "[AUDIO]"
+	}
+	if doc := m.GetDocumentMessage(); doc != nil {
+		if title := doc.GetTitle(); title != "" {
+			return "[DOCUMENT] " + title
+		}
+		return "[DOCUMENT]"
+	}
+	if m.GetStickerMessage() != nil {
+		return "[STICKER]"
+	}
+	if reaction := m.GetReactionMessage(); reaction != nil {
+		if text := reaction.GetText(); text != "" {
+			return "[REACTION] " + text
+		}
+		return "[REACTION]"
+	}
+	if m.GetLocationMessage() != nil {
+		return "[LOCATION]"
+	}
+	if m.GetContactMessage() != nil {
+		return "[CONTACT]"
+	}
+	if m.GetLiveLocationMessage() != nil {
+		return "[LIVE LOCATION]"
+	}
+	if m.GetPollCreationMessage() != nil {
+		return "[POLL] " + m.GetPollCreationMessage().GetName()
+	}
+	if m.GetProtocolMessage() != nil {
+		// Skip protocol/system messages silently
+		return ""
+	}
+	return "[Message]"
+}
+
 // Handle incoming messages
 func (eh *eventHandler) handleMessage(evt *events.Message) {
 	chatJID := evt.Info.Chat.String()
 	timestamp := uint64(evt.Info.Timestamp.Unix())
-	
-	// For simplicity, we'll only handle text messages for now
-	if evt.Message.GetConversation() != "" {
-		text := evt.Message.GetConversation()
-		
-		// Create a Message struct that our application can use
-		msg := Message{
-			Id:          evt.Info.ID,
-			ChatId:      chatJID,
-			FromMe:      evt.Info.IsFromMe,
-			Timestamp:   timestamp,
-			Text:        text,
-			ContactId:   evt.Info.Sender.String(),
-			ContactName: eh.getContactName(evt.Info.Sender),
-			ContactShort: eh.getContactShort(evt.Info.Sender),
-		}
-		
-		// Add to database
-		eh.sm.db.AddMessage(msg)
-		
-		// If this is for the current chat, update the UI
-		if chatJID == eh.sm.currentReceiver {
-			eh.sm.uiHandler.NewMessage(msg)
-		} else {
-			// Notify if message is recent and not in focus
-			if timestamp > uint64(time.Now().Unix()-30) && !evt.Info.IsFromMe {
-				eh.sm.db.NewUnreadChat(chatJID)
-				err := notify(eh.getContactShort(evt.Info.Sender), text)
-				if err != nil {
-					eh.sm.uiHandler.PrintError(err)
-				}
+
+	text := ""
+	m := evt.Message
+	if m != nil {
+		if t := m.GetConversation(); t != "" {
+			text = t
+		} else if ext := m.GetExtendedTextMessage(); ext != nil {
+			text = ext.GetText()
+		} else if img := m.GetImageMessage(); img != nil {
+			if c := img.GetCaption(); c != "" {
+				text = "[IMAGE] " + c
+			} else {
+				text = "[IMAGE]"
 			}
+		} else if m.GetVideoMessage() != nil {
+			if c := m.GetVideoMessage().GetCaption(); c != "" {
+				text = "[VIDEO] " + c
+			} else {
+				text = "[VIDEO]"
+			}
+		} else if m.GetAudioMessage() != nil {
+			text = "[AUDIO]"
+		} else if m.GetDocumentMessage() != nil {
+			text = "[DOCUMENT]"
+		} else if m.GetStickerMessage() != nil {
+			text = "[STICKER]"
+		} else if reaction := m.GetReactionMessage(); reaction != nil {
+			text = "[REACTION] " + reaction.GetText()
+		} else if m.GetLocationMessage() != nil {
+			text = "[LOCATION]"
+		} else if m.GetProtocolMessage() != nil {
+			// skip protocol/system messages
+			return
 		}
 	}
-	
-	// Handle media messages (images, documents, etc.)
-	// This is a simplified version; we just create a text message with a media indicator
-	if evt.Message.GetImageMessage() != nil {
-		imgMsg := evt.Message.GetImageMessage()
-		caption := imgMsg.GetCaption()
-		if caption == "" {
-			caption = "[IMAGE]"
-		} else {
-			caption = "[IMAGE] " + caption
-		}
-		
-		msg := Message{
-			Id:          evt.Info.ID,
-			ChatId:      chatJID,
-			FromMe:      evt.Info.IsFromMe,
-			Timestamp:   timestamp,
-			Text:        caption,
-			ContactId:   evt.Info.Sender.String(),
-			ContactName: eh.getContactName(evt.Info.Sender),
-			ContactShort: eh.getContactShort(evt.Info.Sender),
-		}
-		
-		eh.sm.db.AddMessage(msg)
-		
-		if chatJID == eh.sm.currentReceiver {
-			eh.sm.uiHandler.NewMessage(msg)
+
+	if text == "" {
+		return
+	}
+
+	msg := Message{
+		Id:           evt.Info.ID,
+		ChatId:       chatJID,
+		FromMe:       evt.Info.IsFromMe,
+		Timestamp:    timestamp,
+		Text:         text,
+		ContactId:    evt.Info.Sender.String(),
+		ContactName:  eh.getContactName(evt.Info.Sender),
+		ContactShort: eh.getContactShort(evt.Info.Sender),
+	}
+
+	eh.sm.db.AddMessage(msg)
+
+	if chatJID == eh.sm.currentReceiver {
+		eh.sm.uiHandler.NewMessage(msg)
+	} else if !evt.Info.IsFromMe && timestamp > uint64(time.Now().Unix()-30) {
+		eh.sm.db.NewUnreadChat(chatJID)
+		if err := notify(eh.getContactShort(evt.Info.Sender), text); err != nil {
+			eh.sm.uiHandler.PrintError(err)
 		}
 	}
-	
-	// Make sure to update the chat list with new ordering
+
 	eh.sm.uiHandler.SetChats(eh.sm.db.GetChatIds())
 }
 

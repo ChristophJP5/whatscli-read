@@ -49,9 +49,9 @@ func (md *MessageDatabase) AddMessage(msg Message) bool {
 	// Add message to chat
 	msgs = append(msgs, msg)
 	
-	// Sort by timestamp
+	// Sort by timestamp ascending (oldest first, newest at bottom)
 	sort.Slice(msgs, func(i, j int) bool {
-		return msgs[i].Timestamp > msgs[j].Timestamp
+		return msgs[i].Timestamp < msgs[j].Timestamp
 	})
 	
 	// Store updated messages
@@ -145,9 +145,12 @@ func (md *MessageDatabase) GetChatIds() []Chat {
 		allChats = append(allChats, val)
 	}
 	
-	// Sort all chats by LastMessage timestamp (most recent first)
+	// Sort all chats by LastMessage timestamp (most recent first), then alphabetically
 	sort.Slice(allChats, func(i, j int) bool {
-		return allChats[i].LastMessage > allChats[j].LastMessage
+		if allChats[i].LastMessage != allChats[j].LastMessage {
+			return allChats[i].LastMessage > allChats[j].LastMessage
+		}
+		return strings.ToLower(allChats[i].Name) < strings.ToLower(allChats[j].Name)
 	})
 	
 	return allChats
